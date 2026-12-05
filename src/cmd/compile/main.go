@@ -42,6 +42,7 @@ var archInits = map[string]func(*ssagen.ArchInfo){
 	"s390x":    s390x.Init,
 	"sparc64":  sparc64.Init,
 	"wasm":     wasm.Init,
+	"wasm32":   wasm.Init,
 }
 
 func main() {

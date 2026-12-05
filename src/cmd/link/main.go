@@ -70,7 +70,9 @@ func main() {
 	case "sparc64":
 		arch, theArch = sparc64.Init()
 	case "wasm":
-		arch, theArch = wasm.Init()
+		arch, theArch = wasm.Init(sys.ArchWasm)
+	case "wasm32":
+		arch, theArch = wasm.Init(sys.ArchWasm32)
 	}
 	ld.Main(arch, theArch)
 }

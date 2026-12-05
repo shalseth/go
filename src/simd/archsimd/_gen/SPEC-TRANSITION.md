@@ -297,6 +297,15 @@ prefixes: `Asm:`, `CPU Feature:`, `Emulated[,\n]`, `Deprecated:`,
 first line of a paragraph is checked, so a note can combine prefixes (`Asm:
 VPADDD, CPU Feature: AVX`) and wrap freely.
 
+`CPU Feature:` names the feature a caller must check for before calling the
+method at all. A method that uses a single instruction when some further feature
+is available, and an emulation otherwise, names the feature check that selects
+the instruction in its `Asm:` clause: `Asm: VPCLMULQDQ if CPU feature AVX2CLMUL,
+Emulated otherwise, CPU Feature: AVX2`. Such a method is safe to call without
+that further feature. The `midway` generator reads only the `CPU Feature:`
+clause to decide whether a method is available to portable `simd` at a given
+vector size.
+
 **Checks.** Strict ordering is necessary for idempotence, and the tools perform
 the following checks to ensure we maintain it: (a) In an existing comment,
 spec-owned paragraphs (those without an implementation note prefix) must appear
@@ -538,9 +547,10 @@ covering every task with no `Needs` at all:
 After `cat-delete`, `simd/internal/spec` is the only hand-written description of
 the API: every operation's name, signature, and documentation derives from it,
 in both public packages and on all four targets, and `specfill` fails the build
-if any of them drift. `categories.yaml` is gone. `midway/comments.yaml`
-documents only what spec does not describe: the vector types, `VectorSize`,
-`String` and `Len`. wasmgen and tmplgen no longer carry doc strings.
+if any of them drift. `categories.yaml` is gone. `midway/comments.yaml` is
+also gone: the vector and mask type docs now come from spec too (see "API type
+docs" in `internal/spec/doc.go`). wasmgen and tmplgen no longer carry doc
+strings.
 Hand-written implementations remain hand-written, but their operation doc
 comments are generated.
 
@@ -657,7 +667,7 @@ elements of the result and zero the rest, and widening conversions convert only
 the low elements of their input. The names carry no lane count, since the
 receiver and result types imply it: `ExtendTo*`, `TruncTo*`, `SaturateTo*`, and
 `ConvertTo*`, which work unchanged for scalable vectors. This is spec's
-`ExtendToZ`, `TruncToZ`, `SaturateToZ`, `SaturateIntToUint`, and the
+`ExtendToZ`, `TruncToZ`, `SaturateToZ`, and the
 `ConvertTo*` functions in `internal/spec/converts.go`, which documents them.
 
 On 128-bit vectors, `ExtendLo*` and `ConvertLo*` mean exactly the same as
@@ -665,9 +675,12 @@ On 128-bit vectors, `ExtendLo*` and `ConvertLo*` mean exactly the same as
 `//go:fix inline` (`archsimd/deprecated_*.go`), and `ExtendLoLToZ` and
 `ConvertLoLToZ` now describe exactly those. Delete them along with the wrappers.
 amd64's eight `ExtendLo*` conversions from a 128-bit vector to a wider one, such
-as `Int8x16.ExtendLo8ToInt32`, have no same-width equivalent, so they stay and
-are described by `ExtendLoLToZWiden`. Revisit them if a cheap 128-to-256-bit
-widening operation makes `x.ExtendTo*()` on a wider vector just as good.
+as `Int8x16.ExtendLo8ToInt32`, have no same-width equivalent, and are described
+by `ExtendLoLToZWiden`. `Enlarge` makes them unnecessary: `x.Enlarge()` (once
+per doubling) followed by `ExtendTo*` means the same thing, and the compiler's
+"simd enlarge" pass compiles it to the same single instruction, including load
+folding. So they are also deprecated `//go:fix inline` wrappers in
+`deprecated_amd64.go`; delete them and `ExtendLoLToZWiden` with the others.
 `cmd/specls -f 'ExtendLo|ConvertLo'` produces exactly the declarations the API
 has.
 
@@ -994,8 +1007,8 @@ Every configuration can be tested fully and practically: amd64 including
 AVX512 on the gotip-linux-amd64 gomote, NEON on the gotip-linux-arm64
 gomote (or `qemu-aarch64 -cpu neoverse-n1`), SVE with `qemu-aarch64 -cpu
 neoverse-n2` (128-bit) and `-cpu neoverse-v1` (256-bit), and wasm with `node`.
-See "Testing on other platforms" in [README.md](README.md) for the per-builder
-feature tables, commands, and known emulator limitations.
+See "Testing on other platforms" in [the simd README](../../README.md) for the
+per-builder feature tables, commands, and known emulator limitations.
 
 Emulation is fast enough for the conformance suite: each package's conformance
 tests take seconds under `qemu-aarch64`. `qemu-aarch64 -cpu neoverse-n1` is

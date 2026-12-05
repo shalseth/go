@@ -245,8 +245,8 @@ func newConfig(arch string, types ssa.Types, ctxt *obj.Link, optimize, softfloat
 		c.BigEndian = true
 		// SPARC V9 traps on unaligned access.
 		c.UnalignedOK = false
-	case "wasm":
-		c.PtrSize = 8
+	case "wasm", "wasm32":
+		c.PtrSize = int64(ctxt.Arch.PtrSize)
 		c.RegSize = 8
 		c.LowerBlock = wasm.RewriteBlock
 		c.LowerValue = wasm.RewriteValue

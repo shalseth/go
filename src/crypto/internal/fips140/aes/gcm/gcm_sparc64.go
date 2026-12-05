@@ -125,27 +125,24 @@ func finish(g *GCM, y, tagMask *[2]uint64, dataLen, textLen int) {
 	y[1] ^= tagMask[1]
 }
 
-func seal(out []byte, g *GCM, nonce, plaintext, data []byte) {
+func seal(out, tag []byte, g *GCM, nonce, plaintext, data []byte) {
 	if !supportsAESGCM {
-		sealGeneric(out, g, nonce, plaintext, data)
+		sealGeneric(out, tag, g, nonce, plaintext, data)
 		return
 	}
 	var ctr, y [2]uint64
 	tagMask := start(g, nonce, &ctr)
 	ghashUpdate(g, &y, data)
-	counterCrypt(g, out[:len(plaintext)], plaintext, &ctr)
-	ghashUpdate(g, &y, out[:len(plaintext)])
+	counterCrypt(g, out, plaintext, &ctr)
+	ghashUpdate(g, &y, out)
 	finish(g, &y, &tagMask, len(data), len(plaintext))
-	copy(out[len(plaintext):], words(&y))
+	copy(tag, words(&y))
 }
 
-func open(out []byte, g *GCM, nonce, ciphertext, data []byte) error {
+func open(out []byte, g *GCM, nonce, ciphertext, tag, data []byte) error {
 	if !supportsAESGCM {
-		return openGeneric(out, g, nonce, ciphertext, data)
+		return openGeneric(out, g, nonce, ciphertext, tag, data)
 	}
-	tag := ciphertext[len(ciphertext)-g.tagSize:]
-	ciphertext = ciphertext[:len(ciphertext)-g.tagSize]
-
 	var ctr, y [2]uint64
 	tagMask := start(g, nonce, &ctr)
 	ghashUpdate(g, &y, data)

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"text/template"
+	"unicode"
 )
 
 var (
@@ -30,6 +31,14 @@ import (
 
 func ssaGenSIMD{{.FuncInfix}}Value(s *ssagen.State, v *ssa.Value) bool {
 	var p *obj.Prog
+{{- if .FalseDep}}
+	// Some instructions have a false dependency on their output register,
+	// at least on some CPUs (e.g. AMD Zen 4, Zen 5).
+	switch v.Op {
+	case {{.FalseDep}}:
+		simdBreakFalseDep(s, v)
+	}
+{{- end}}
 	switch v.Op {{"{"}}{{end}}
 {{define "case"}}
 	case {{.Cases}}:
@@ -128,6 +137,7 @@ type tplSSAHeader struct {
 	// name when a target shares another's backend package.
 	// Empty for the primary target.
 	FuncInfix string
+	FalseDep  string
 }
 
 // getArrangementFromOp extracts the arrangement constant from an SSA op name for ARM64.
@@ -135,10 +145,10 @@ type tplSSAHeader struct {
 func getArrangementFromOp(archInfo ArchInfo, caseStr string) string {
 	if archInfo.isSVE() {
 		// SVE machine op names end in a single element-size letter (ZADD -> ZADDB,
-		// ZSQADD -> ZSQADDD), then the ssaVariant if any (ZLSLBconst). Match the
-		// suffix, not any occurrence: "ZSQADDD" contains "S" (from SQADD) but its
-		// arrangement is the trailing "D".
-		name := strings.TrimSuffix(caseStr, "const")
+		// ZSQADD -> ZSQADDD), then the lowercase ssaVariant if any (ZLSLBconst,
+		// ZLSLBvec). Match the suffix, not any occurrence: "ZSQADDD" contains "S"
+		// (from SQADD) but its arrangement is the trailing "D".
+		name := strings.TrimRightFunc(caseStr, unicode.IsLower)
 		for _, a := range archInfo.Arrangements {
 			if strings.HasSuffix(name, a) {
 				return archInfo.Arch + ".ARNG_" + a
@@ -159,12 +169,14 @@ func getArrangementFromOp(archInfo ArchInfo, caseStr string) string {
 func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 	archInfo := CurrentArch()
 	var ZeroingMask []string
+	var FalseDep []string
 	// narrowFix maps the case expression of a machine op, such as
 	// "ssaop.OpAMD64VPMOVSXBD256" (or its Merging or load form), to the Go
 	// statements that fix up its narrow registers (see narrowRegFixes).
-	// Several operations can share a machine op (for example, ExtendLo8ToInt32
-	// and ExtendToInt32 both use VPMOVSXBD256), so this collects fixes from all
-	// of them, not just the first.
+	// Several operations can share a machine op (for example,
+	// Int32x8.TruncToInt8 and Uint32x8.TruncToUint8 both use
+	// VPMOVDB256), so this collects fixes from all of them, not just the
+	// first.
 	narrowFix := map[string]string{}
 	addNarrow := func(op Operation, caseStr string) {
 		fixes := narrowRegFixes(op)
@@ -250,8 +262,7 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 			regShapeMerging := regShape
 			if shapeOut != OneVregOutAtIn {
 				op = op.mergingOp()
-				regShapeMerging, err = op.regShape(mem)
-				regShapeMerging += "ResultInArg0"
+				regShapeMerging, err = computeBaseRegShape(op, mem, shapeIn, OneVregOutAtIn, immOpArg, immType)
 			}
 			if err != nil {
 				return err
@@ -288,14 +299,17 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 	for _, op := range ops {
 		shapeIn, shapeOut, maskType, immType, gOp, immOpArg := op.shape()
 		asm := machineOpName(maskType, gOp)
-		// Collect the narrow register fixes for op's machine op and its
-		// merging and load-folded forms. This comes before the seen check
-		// below because op may share its machine op with an earlier operation
-		// that has no narrow operands. For example, VPMOVSXBD256 is first seen
-		// for Int8x16.ExtendLo8ToInt32, whose X register input matches its Go
-		// type, and only Int8x32.ExtendToInt32 needs a fix. The fix is harmless
-		// for the other operation, since it renames a register to the name it
-		// already has.
+		// Collect the narrow register fixes for op's machine op and
+		// its merging and load-folded forms. This comes before the
+		// seen check below because op may share its machine op with
+		// an earlier operation that has no narrow operands. The fix
+		// is harmless for the other operation, since it renames a
+		// register to the name it already has. The same holds when
+		// the compiler's "simd enlarge" pass (see
+		// writeSIMDEnlargeTables) gives a machine op an input
+		// narrower than its Go type: VPMOVSXBD256 can take an
+		// Int8x16 input from x.Enlarge().ExtendToInt32(), whose X
+		// register already has the name the fix gives it.
 		addNarrow(op, fmt.Sprintf("ssaop.Op%s%s", archInfo.ArchUpper, asm))
 		if op.hasMaskedMerging(maskType, shapeOut) {
 			mop := op
@@ -325,6 +339,9 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 		}
 		if err := classifyOp(op, maskType, shapeIn, shapeOut, caseStr, NoMem, immOpArg, immType); err != nil {
 			panic(err)
+		}
+		if gOp.FalseDep != nil && *gOp.FalseDep {
+			FalseDep = append(FalseDep, caseStr)
 		}
 
 		// Generate hi-half "2" variant SSA lowering case.
@@ -356,6 +373,9 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 				}
 			} else if isZeroMasking {
 				ZeroingMask = append(ZeroingMask, caseStr+"load")
+				if gOp.FalseDep != nil && *gOp.FalseDep {
+					FalseDep = append(FalseDep, caseStr+"load")
+				}
 			}
 		}
 	}
@@ -372,6 +392,7 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 		ObjArch:         archInfo.ObjArch,
 		GeneratedHeader: archInfo.GeneratedHeader,
 		FuncInfix:       archInfo.ssaGenFuncInfix(),
+		FalseDep:        strings.Join(FalseDep, ",\n\t\t"),
 	}
 	if err := ssaTemplates.ExecuteTemplate(buffer, "header", headerData); err != nil {
 		panic(fmt.Errorf("failed to execute header template: %w", err))
@@ -403,7 +424,7 @@ func writeSIMDSSA(buffer *bytes.Buffer, ops []Operation) {
 			groupCases := arrangementGroups[arrangement]
 			data := tplSSAData{
 				Cases:  strings.Join(groupCases, ",\n\t\t"),
-				Helper: "simd" + capitalizeFirst(regShape),
+				Helper: "simd" + capitalizeFirst(strings.ReplaceAll(regShape, "k07", "k")),
 			}
 			if arrangement != "" {
 				data.Arrangement = arrangement

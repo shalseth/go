@@ -290,7 +290,7 @@ var ArchWasm = &Arch{
 	RegSize:        8,
 	MinLC:          1,
 	Alignment:      1,
-	CanMergeLoads:  false,
+	CanMergeLoads:  true,
 	HasLR:          false,
 	FixedFrameSize: 0,
 }
@@ -324,4 +324,5 @@ var Archs = [...]*Arch{
 	ArchS390X,
 	ArchSPARC64,
 	ArchWasm,
+	ArchWasm32,
 }

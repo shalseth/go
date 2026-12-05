@@ -250,7 +250,6 @@ func TestIntendedInlining(t *testing.T) {
 			"UUID.String",
 		},
 		"path": {
-			"Base",
 			"scanChunk",
 		},
 		"path/filepath": {
@@ -286,9 +285,15 @@ func TestIntendedInlining(t *testing.T) {
 		// (*Bool).CompareAndSwap is just over budget on 32-bit systems (386, arm).
 		want["sync/atomic"] = append(want["sync/atomic"], "(*Bool).CompareAndSwap")
 	}
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" && runtime.GOARCH != "loong64" {
+		// path.Base calls bytealg.LastIndexByteString. On these platforms it is
+		// implemented in assembly and is therefore not inlinable. This pushes
+		// path.Base over the inlining budget.
+		want["path"] = append(want["path"], "Base")
+	}
 
 	switch runtime.GOARCH {
-	case "386", "wasm", "arm":
+	case "386", "wasm", "wasm32", "arm":
 	default:
 		// TODO(mvdan): As explained in /test/inline_sync.go, some
 		// architectures don't have atomic intrinsics, so these go over
@@ -303,7 +308,7 @@ func TestIntendedInlining(t *testing.T) {
 		}
 	}
 
-	if runtime.GOARCH != "wasm" {
+	if runtime.GOARCH != "wasm" && runtime.GOARCH != "wasm32" {
 		// mutex implementation for multi-threaded GOARCHes
 		want["runtime"] = append(want["runtime"],
 			// in the fast paths of lock2 and unlock2

@@ -438,6 +438,14 @@ const (
 	R_DWTXTADDR_U3
 	R_DWTXTADDR_U4
 
+	// R_WASMPC resolves to a wasm32 continuation. Its low word is a logical
+	// PC token and its high word is a function-table handle.
+	R_WASMPC
+
+	// R_WASMFCALL resolves to a wasm32 call_indirect table index.
+	// This value is not a Go PC.
+	R_WASMFCALL
+
 	// R_CALLSPARC64 resolves the 30-bit word-scaled displacement of a
 	// SPARC V9 CALL instruction.
 	R_CALLSPARC64
