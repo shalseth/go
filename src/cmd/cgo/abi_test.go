@@ -2504,6 +2504,101 @@ func TestLayoutAndTrampolineMIPS64(t *testing.T) {
 	}
 }
 
+func TestLayoutAndTrampolineSPARC64(t *testing.T) {
+	typeMap := map[string]BindingType{
+		"FI":     {Name: "FI", Def: "struct {\n\tf float32\n\ti int32\n}", Size: 8, Align: 4},
+		"DL":     {Name: "DL", Def: "struct {\n\td float64\n\tl int64\n}", Size: 16, Align: 8},
+		"LD":     {Name: "LD", Def: "struct {\n\tl int64\n\td float64\n}", Size: 16, Align: 8},
+		"ArrF2":  {Name: "ArrF2", Def: "struct {\n\ta [2]float32\n}", Size: 8, Align: 4},
+		"NestF":  {Name: "NestF", Def: "struct {\n\ti int32\n\tinner struct {\n\t\tf float32\n\t}\n}", Size: 8, Align: 4},
+		"Odd3":   {Name: "Odd3", Def: "struct {\n\tb [3]uint8\n}", Size: 3, Align: 1},
+		"Big24":  {Name: "Big24", Def: "struct {\n\ta int64\n\tb int64\n\tc int64\n}", Size: 24, Align: 8},
+		"Quad":   {Name: "Quad", Def: "struct {\n\ta float64\n\tb float64\n\tc float64\n\td float64\n}", Size: 32, Align: 8},
+		"Big40":  {Name: "Big40", Def: "struct {\n\ta [5]int64\n}", Size: 40, Align: 8},
+		"Mixed4": {Name: "Mixed4", Def: "struct {\n\ta int64\n\tb float64\n\tc int64\n\td float32\n}", Size: 32, Align: 8},
+	}
+	cfg := getABI("linux", "sparc64")
+	type want struct {
+		regs       []string
+		byPtr      bool
+		stackOff   int64
+		stackBytes int64
+	}
+	check := func(name string, p ParamLoc, w want) {
+		t.Helper()
+		if !slices.Equal(p.Regs, w.regs) || p.PassByPtr != w.byPtr || p.StackOff != w.stackOff || p.StackBytes != w.stackBytes {
+			t.Errorf("sparc64 %s = %+v, want %+v", name, p, w)
+		}
+	}
+
+	// Every argument takes an 8-byte slot. Integers in slots 0..5 use
+	// %o0..%o5, floats in slots 0..15 the FP registers for their slot.
+	lay := cfg.layout(BindingFunc{Name: "S", Params: []string{"int32", "float64", "float32", "int64", "int64", "int64", "int64", "float64", "uint8"}}, typeMap)
+	check("int32", lay.Params[0], want{regs: []string{"R8"}})
+	check("float64", lay.Params[1], want{regs: []string{"D2"}})
+	check("float32", lay.Params[2], want{regs: []string{"F5"}})
+	check("int64 in slot 6", lay.Params[6], want{stackOff: 176})
+	check("float64 in slot 7", lay.Params[7], want{regs: []string{"D14"}})
+	check("uint8 in slot 8", lay.Params[8], want{stackOff: 192})
+
+	// Small structs travel as their memory image, with float members
+	// (not array elements) in the FP registers for their offset too.
+	lay = cfg.layout(BindingFunc{Name: "S", Params: []string{"FI", "DL", "ArrF2", "NestF", "Odd3", "Big24"}}, typeMap)
+	check("FI", lay.Params[0], want{regs: []string{"R8", "F0"}})
+	check("DL", lay.Params[1], want{regs: []string{"R10", "D2"}})
+	check("ArrF2", lay.Params[2], want{regs: []string{"R11"}})
+	check("NestF", lay.Params[3], want{regs: []string{"R12", "F9"}})
+	check("Odd3", lay.Params[4], want{regs: []string{"R13"}})
+	check("Big24", lay.Params[5], want{stackOff: 176, byPtr: true})
+
+	// A struct split between the last integer register and the stack.
+	lay = cfg.layout(BindingFunc{Name: "S", Params: []string{"int64", "int64", "int64", "int64", "int64", "LD"}}, typeMap)
+	check("LD in slots 5-6", lay.Params[5], want{regs: []string{"R13", "D12"}, stackOff: 176, stackBytes: 8})
+
+	// complex numbers use FP registers like a struct of two floats.
+	lay = cfg.layout(BindingFunc{Name: "S", Params: []string{"complex64", "complex128"}}, typeMap)
+	check("complex64", lay.Params[0], want{regs: []string{"F0", "F1"}})
+	check("complex128", lay.Params[1], want{regs: []string{"D2", "D4"}})
+
+	// Up to 32 bytes are returned in %o0..%o3 and %f0..%f7, larger through
+	// a hidden pointer in %o0 that takes the first slot.
+	for ret, regs := range map[string][]string{
+		"Quad":   {"D0", "D2", "D4", "D6"},
+		"Mixed4": {"R8", "R10", "D2", "F6"},
+		"DL":     {"R9", "D0"},
+		"ArrF2":  {"R8"},
+	} {
+		lay := cfg.layout(BindingFunc{Name: "R", Ret: ret}, typeMap)
+		if lay.Ret.Indirect || !slices.Equal(lay.Ret.Regs, regs) {
+			t.Errorf("sparc64 returning %s = %+v, want %v", ret, lay.Ret, regs)
+		}
+	}
+	lay = cfg.layout(BindingFunc{Name: "R", Params: []string{"int64"}, Ret: "Big40"}, typeMap)
+	if !lay.Ret.Indirect || !slices.Equal(lay.Params[0].Regs, []string{"R9"}) {
+		t.Errorf("sparc64 returning Big40 = %+v, want hidden pointer in R8 and int64 in R9", lay)
+	}
+
+	// The callback copies the stack part of LD before storing its
+	// registers: D12 carries the member that also sits in memory.
+	var tramp, cb bytes.Buffer
+	fn := BindingFunc{Name: "Split", CName: "split", Params: []string{"int64", "int64", "int64", "int64", "int64", "LD"}, Ret: "Quad"}
+	cfg.writeTrampoline(&tramp, fn, typeMap)
+	cfg.writeCallbackTrampoline(&cb, BindingFunc{Name: "CbSplit", Params: fn.Params, Ret: fn.Ret}, typeMap)
+	out := cb.String()
+	if !strings.HasPrefix(strings.TrimLeft(out[strings.Index(out, "\n")+1:], "\t"), "SAVE\t$-") {
+		t.Errorf("sparc64 callback must open a register window first:\n%s", out)
+	}
+	stack, reg := strings.Index(out, "(BSP), R17"), strings.Index(out, "FMOVD\tD12")
+	if stack < 0 || reg < 0 || stack > reg {
+		t.Errorf("sparc64 callback must copy the stack part of LD before storing D12:\n%s", out)
+	}
+	for name, out := range map[string]string{"trampoline": tramp.String(), "callback": out} {
+		if strings.Contains(out, ", BSP, ") {
+			t.Errorf("sparc64 %s computes an address with ADD on BSP, which does not assemble:\n%s", name, out)
+		}
+	}
+}
+
 func TestAssembleTrampolines(t *testing.T) {
 	testenv.MustHaveExec(t)
 	goTool := testenv.GoToolPath(t)
@@ -2583,6 +2678,10 @@ func TestAssembleTrampolines(t *testing.T) {
 				if cfg.SysVI386SretPop && strings.Contains(line, "SUBL\t$4, SP") {
 					continue
 				}
+				// sparc64 callbacks open a register window with SAVE.
+				if cfg.Arch == "sparc64" && strings.Contains(line, "SAVE\t") {
+					continue
+				}
 				t.Errorf("unexpected auto-SPWRITE for %s/%s: %s\nASM:\n%s", tgt[0], tgt[1], line, buf.String())
 			}
 		})
@@ -2600,6 +2699,7 @@ var allABITargets = [][2]string{
 	{"linux", "arm"}, {"android", "arm"}, {"openbsd", "arm"}, {"linux", "mips"}, {"linux", "mipsle"},
 	{"linux", "ppc64"}, {"linux", "ppc64le"}, {"aix", "ppc64"}, {"linux", "s390x"},
 	{"linux", "riscv64"}, {"linux", "loong64"}, {"linux", "mips64"}, {"linux", "mips64le"},
+	{"linux", "sparc64"},
 }
 
 // TestIndirectAndStaticTrampolines checks that //cgo:dynload methods call

@@ -119,6 +119,7 @@ type leafField struct {
 	isFloat bool
 	signed  bool
 	direct  bool // Scalar member of the enclosing struct itself, not flattened from an array, nested struct, or complex type
+	inArray bool // Flattened from an array element
 }
 
 // typeInfo holds the byte size, alignment, ABI classification, and flattened
@@ -175,6 +176,7 @@ type asmOps struct {
 	useAdjSP   bool   // True if SP adjustments must use ADJSP so obj tracks pcsp without FuncFlagSPWrite
 	negSubSP   bool   // True if decrementing SP uses add with $-size rather than sub with $size
 	alignDisp4 bool   // True if 8-byte loads/stores and signed 4-byte loads require 4-byte-aligned displacements (PPC64 DS-form)
+	movAddr    bool   // True if addresses are formed with mov $off(base), reg, the only form taking the stack pointer (SPARC64)
 }
 
 // ABIConfig defines the C calling convention rules and assembly primitives
@@ -345,6 +347,7 @@ func (cfg *ABIConfig) inspectExpr(expr ast.Expr, types map[string]BindingType, s
 			for _, f := range ed.fields {
 				f.offset += delta
 				f.direct = false
+				f.inArray = true
 				fields = append(fields, f)
 			}
 		}
@@ -1004,6 +1007,10 @@ func (cfg *ABIConfig) emitAddr(w io.Writer, base string, off int64, reg string) 
 		fmt.Fprintf(w, "\t%s\t%d(%s), %s\n", cfg.asm.lea, off, base, reg)
 		return
 	}
+	if cfg.asm.movAddr {
+		fmt.Fprintf(w, "\t%s\t$%d(%s), %s\n", cfg.asm.mov, off, base, reg)
+		return
+	}
 	fmt.Fprintf(w, "\t%s\t$%d, %s, %s\n", cfg.asm.add, off, base, reg)
 }
 
@@ -1643,9 +1650,8 @@ func (cfg *ABIConfig) writeCallbackTrampoline(w io.Writer, fn BindingFunc, types
 			}
 			cfg.emitCopyMem(w, ptrReg, 0, cfg.SPReg, baseOff+p.GoOffset, p.Size, pAlign, copyReg)
 		} else if len(slots) > 0 {
-			for _, slot := range slots {
-				cfg.emitStoreSlot(w, slot, cfg.SPReg, baseOff+p.GoOffset)
-			}
+			// Copy the stack part first: on sparc64 it can hold float
+			// members that also arrive in registers.
 			if p.StackBytes > 0 {
 				regBytes := p.Size - p.StackBytes
 				srcBase, srcOff := cfg.SPReg, callerSPOff+p.StackOff
@@ -1653,6 +1659,9 @@ func (cfg *ABIConfig) writeCallbackTrampoline(w io.Writer, fn BindingFunc, types
 					srcBase, srcOff = cfg.StackArgAddr(p.StackOff, callerSPOff)
 				}
 				cfg.emitCopyMem(w, srcBase, srcOff, cfg.SPReg, baseOff+p.GoOffset+regBytes, p.StackBytes, pAlign, cfg.TmpReg)
+			}
+			for _, slot := range slots {
+				cfg.emitStoreSlot(w, slot, cfg.SPReg, baseOff+p.GoOffset)
 			}
 		} else if cfg.ComplexFloatSplitStack && info.isComplex && p.Size == 8 {
 			// The float32 halves of a complex64 occupy separate stack slots.
@@ -3576,6 +3585,283 @@ func newMIPS64ABI(arch string, bigEndian bool) *ABIConfig {
 var mips64ABI = newMIPS64ABI("mips64", true)
 var mips64leABI = newMIPS64ABI("mips64le", false)
 
+// SPARC V9 (64-bit) C calling convention:
+// "SPARC Compliance Definition 2.4.1", Chapter 3P (the 64-bit psABI), as
+// implemented by GCC.
+//
+// Summary:
+//   - Arguments occupy consecutive 8-byte slots. Integer and pointer
+//     arguments in slots 0..5 go in %o0..%o5, extended to 64 bits; later
+//     slots are in memory at 128+8*slot(SP), past the 128-byte register
+//     window save area.
+//   - A float or double in slot s < 16 goes in %f(2s+1) or %d(2s); later
+//     ones are right-justified in their memory slot.
+//   - A struct of at most 16 bytes, _Complex float, and _Complex double are
+//     passed like their memory image in their slots, except that each float
+//     or double member (including members of nested structs, but not array
+//     elements) in slot s < 16 goes in the FP register for its offset o,
+//     %f(2s+o/4) or %d(2s+o/4). Larger structs are passed by reference to a
+//     caller-made copy.
+//   - A struct of at most 32 bytes is returned the same way in %o0..%o3 and
+//     %f0..%f7; a larger one through a hidden pointer in %o0, which takes
+//     slot 0.
+//
+// Go-to-C trampolines run flat in the register window that runtime.asmcgocall
+// opens for C, keeping their own state in its local registers. Callbacks
+// open a window of their own with SAVE, since the C caller's local and in
+// registers must survive.
+
+// sparc64SlotOff returns the stack offset of argument slot s.
+func sparc64SlotOff(s int) int64 {
+	return 128 + 8*int64(s)
+}
+
+// sparc64FPLeaf reports whether leaf f of a composite is passed or returned
+// in an FP register: a float or double that is not an array element.
+func sparc64FPLeaf(info typeInfo, f leafField) bool {
+	return f.isFloat && (info.isComplex || !f.inArray)
+}
+
+// sparc64WordNeedsGPR reports whether the 8-byte word at off of a composite
+// has contents that travel in an integer register.
+func sparc64WordNeedsGPR(info typeInfo, off int64) bool {
+	if !info.fieldsOK {
+		return true
+	}
+	seen := false
+	for _, f := range info.fields {
+		if f.offset < off || f.offset >= off+8 {
+			continue
+		}
+		seen = true
+		if !sparc64FPLeaf(info, f) {
+			return true
+		}
+	}
+	return !seen
+}
+
+// sparc64CompositeRegs assigns the registers for a composite starting in
+// slot s with nInt integer registers (starting at intRegs[0]) and FP
+// registers up to single-precision register maxFP. It lists the integer
+// registers first, in word order, then the FP registers in member order.
+func sparc64CompositeRegs(info typeInfo, s int, intRegs []string, maxFP int) []string {
+	var regs []string
+	nWords := int((info.size + 7) / 8)
+	for k := range nWords {
+		if s+k < len(intRegs) && sparc64WordNeedsGPR(info, int64(k)*8) {
+			regs = append(regs, intRegs[s+k])
+		}
+	}
+	if info.fieldsOK {
+		for _, f := range info.fields {
+			if !sparc64FPLeaf(info, f) {
+				continue
+			}
+			idx := 2*s + int(f.offset/4)
+			if idx >= maxFP {
+				continue
+			}
+			if f.size == 8 {
+				regs = append(regs, fmt.Sprintf("D%d", idx))
+			} else {
+				regs = append(regs, fmt.Sprintf("F%d", idx))
+			}
+		}
+	}
+	return regs
+}
+
+func sparc64IsFloatReg(reg string) bool {
+	return strings.HasPrefix(reg, "F") || strings.HasPrefix(reg, "D")
+}
+
+// sparc64CompositeRegSlots maps the registers sparc64CompositeRegs chose
+// back to the words and members they carry. The integer registers carry the
+// leading words that need one, the FP registers the leading FP members.
+func sparc64CompositeRegSlots(cfg *ABIConfig, info typeInfo, _ bool, regs []string) ([]regSlot, bool) {
+	var intRegs, fpRegs []string
+	for _, r := range regs {
+		if sparc64IsFloatReg(r) {
+			fpRegs = append(fpRegs, r)
+		} else {
+			intRegs = append(intRegs, r)
+		}
+	}
+	align := min(max(info.align, 1), cfg.PtrSize)
+	var slots []regSlot
+	for off := int64(0); off < info.size && len(intRegs) > 0; off += 8 {
+		if !sparc64WordNeedsGPR(info, off) {
+			continue
+		}
+		size := min(8, info.size-off)
+		slots = append(slots, regSlot{reg: intRegs[0], offset: off, size: size, align: align, leftJustify: size < 8})
+		intRegs = intRegs[1:]
+	}
+	if len(intRegs) != 0 {
+		return nil, false
+	}
+	if info.fieldsOK {
+		for _, f := range info.fields {
+			if len(fpRegs) == 0 {
+				break
+			}
+			if !sparc64FPLeaf(info, f) {
+				continue
+			}
+			slots = append(slots, regSlot{reg: fpRegs[0], offset: f.offset, size: f.size, align: f.align, isFloat: true})
+			fpRegs = fpRegs[1:]
+		}
+	}
+	if len(fpRegs) != 0 {
+		return nil, false
+	}
+	return slots, true
+}
+
+func sparc64AssignParam(cfg *ABIConfig, _ BindingFunc, _ int, info typeInfo, st *abiState) ParamLoc {
+	if info.size == 0 {
+		return ParamLoc{}
+	}
+	s := st.intIdx
+	nInt := len(cfg.IntRegs)
+	if info.composite && info.size > 16 {
+		st.intIdx++
+		if s < nInt {
+			return ParamLoc{Size: info.size, PassByPtr: true, Regs: []string{cfg.IntRegs[s]}}
+		}
+		st.stackOff = max(st.stackOff, sparc64SlotOff(s+1))
+		return ParamLoc{Size: info.size, PassByPtr: true, StackOff: sparc64SlotOff(s)}
+	}
+	nSlots := int((info.size + 7) / 8)
+	st.intIdx += nSlots
+	if s+nSlots > nInt {
+		// Slots past the integer registers are reserved in memory even
+		// when the value travels in an FP register.
+		st.stackOff = max(st.stackOff, sparc64SlotOff(s+nSlots))
+	}
+	if !info.composite {
+		switch {
+		case info.isFloat && s < 16 && info.size == 8:
+			return ParamLoc{Size: info.size, IsFloat: true, Regs: []string{fmt.Sprintf("D%d", 2*s)}}
+		case info.isFloat && s < 16:
+			return ParamLoc{Size: info.size, IsFloat: true, Regs: []string{fmt.Sprintf("F%d", 2*s+1)}}
+		case !info.isFloat && s < nInt:
+			return ParamLoc{Size: info.size, Regs: []string{cfg.IntRegs[s]}}
+		}
+		return ParamLoc{Size: info.size, IsFloat: info.isFloat, StackOff: sparc64SlotOff(s)}
+	}
+	regs := sparc64CompositeRegs(info, s, cfg.IntRegs, 32)
+	if len(regs) == 0 {
+		return ParamLoc{Size: info.size, StackOff: sparc64SlotOff(s)}
+	}
+	loc := ParamLoc{Size: info.size, Regs: regs}
+	if regWords := min(max(nInt-s, 0), nSlots); regWords < nSlots {
+		// The rest is in memory. Its FP members also travel in FP
+		// registers, so a callback copies the memory part first and
+		// lets the registers overwrite them.
+		loc.StackOff = sparc64SlotOff(s + regWords)
+		loc.StackBytes = info.size - int64(regWords)*8
+	}
+	return loc
+}
+
+func sparc64AssignRet(cfg *ABIConfig, _ BindingFunc, info typeInfo, st *abiState) RetLoc {
+	switch {
+	case info.size == 0:
+		return RetLoc{}
+	case !info.composite && info.isFloat && info.size == 8:
+		return RetLoc{Size: info.size, IsFloat: true, Regs: []string{"D0"}}
+	case !info.composite && info.isFloat:
+		return RetLoc{Size: info.size, IsFloat: true, Regs: []string{"F0"}}
+	case !info.composite:
+		return RetLoc{Size: info.size, Regs: []string{cfg.IntRetRegs[0]}}
+	case info.size > 32:
+		st.intIdx = 1
+		return RetLoc{Size: info.size, Indirect: true}
+	}
+	regs := sparc64CompositeRegs(info, 0, cfg.IntRetRegs, 8)
+	return RetLoc{Size: info.size, IsFloat: !slices.ContainsFunc(regs, func(r string) bool { return !sparc64IsFloatReg(r) }), Regs: regs}
+}
+
+// sparc64SaveImm opens a register window with a frame of size bytes.
+func sparc64SaveImm(w io.Writer, size int64) {
+	if size <= 4096 {
+		fmt.Fprintf(w, "\tSAVE\t$-%d, RSP, RSP\n", size)
+		return
+	}
+	fmt.Fprintf(w, "\tMOVD\t$-%d, R1\n", size)
+	fmt.Fprintf(w, "\tSAVE\tR1, RSP, RSP\n")
+}
+
+var sparc64ABI = &ABIConfig{
+	Arch:              "sparc64",
+	PtrSize:           8,
+	CLongSize:         8,
+	StackAlign:        16,
+	ShadowSpace:       176,
+	IntRegs:           []string{"R8", "R9", "R10", "R11", "R12", "R13"},
+	FloatRegs:         []string{"D0", "D2", "D4", "D6", "D8", "D10", "D12", "D14", "D16", "D18", "D20", "D22", "D24", "D26", "D28", "D30"},
+	IntRetRegs:        []string{"R8", "R9", "R10", "R11"},
+	FloatRetRegs:      []string{"D0", "D2", "D4", "D6"},
+	MaxRegStructSize:  32,
+	IndirectRetReg:    "R8",
+	IndirectRetInArg:  true,
+	AssignParam:       sparc64AssignParam,
+	AssignRet:         sparc64AssignRet,
+	CompositeRegSlots: sparc64CompositeRegSlots,
+	IsFloatReg:        sparc64IsFloatReg,
+	// BSP is the stack pointer without the 2047-byte bias.
+	SPReg:                  "BSP",
+	CalleeSavedReg:         "R16",
+	TmpReg:                 "R17",
+	TmpReg2:                "R18",
+	IndCallReg:             "R19",
+	ZeroVal:                "ZR",
+	LocalFrameOff:          176,
+	BigEndian:              true,
+	LeftJustifyBEComposite: true,
+	StrictAlign:            true,
+	asm: asmOps{
+		mov:   "MOVD",
+		loadB: "MOVB", loadBU: "MOVUB", loadH: "MOVH", loadHU: "MOVUH", loadW: "MOVW", loadWU: "MOVUW",
+		storeB: "MOVB", storeH: "MOVH", storeW: "MOVW",
+		fmovS: "FMOVS", fmovD: "FMOVD",
+		shl: "SLLD", shr: "SRLD", or: "OR", add: "ADD", sub: "SUB",
+		negSubSP: true,
+		movAddr:  true,
+	},
+	TrampolinePrologue: func(w io.Writer, lay FuncLayout) func(io.Writer) {
+		// Flat, in the window asmcgocall opened: its local registers
+		// survive the C call, and %o7 does not, so the return address
+		// is kept in R20.
+		fmt.Fprintf(w, "\tADD\t$-%d, RSP\n", lay.StackSize)
+		fmt.Fprintf(w, "\tMOVD\tLR, R20\n")
+		fmt.Fprintf(w, "\tMOVD\tR8, R16\n")
+		return func(w io.Writer) {
+			fmt.Fprintf(w, "\tMOVD\tR20, LR\n")
+			fmt.Fprintf(w, "\tADD\t$%d, RSP\n", lay.StackSize)
+		}
+	},
+	CallbackPrologue: func(w io.Writer, frameSize int64) int64 {
+		total := 176 + frameSize
+		sparc64SaveImm(w, total)
+		// The arguments arrived in the caller's %o registers, which are
+		// now %i0..%i5. Move them to where the layout names them.
+		for i := range 6 {
+			fmt.Fprintf(w, "\tMOVD\tR%d, R%d\n", 24+i, 8+i)
+		}
+		return total
+	},
+	CallbackEpilogue: func(w io.Writer, _ int64, _ bool) {
+		for i := range 4 {
+			fmt.Fprintf(w, "\tMOVD\tR%d, R%d\n", 8+i, 24+i)
+		}
+		fmt.Fprintf(w, "\tRESTORE\tZR, ZR, ZR\n")
+		fmt.Fprintf(w, "\tRET\n")
+	},
+}
+
 // getABI returns the ABIConfig for the given targetOS/targetArch.
 func getABI(targetOS, targetArch string) *ABIConfig {
 	var cfg ABIConfig
@@ -3650,6 +3936,8 @@ func getABI(targetOS, targetArch string) *ABIConfig {
 			cfg.FloatRegs = nil
 			cfg.FloatRetRegs = nil
 		}
+	case "sparc64":
+		cfg = *sparc64ABI
 	default:
 		panic("unsupported arch: " + targetArch)
 	}
