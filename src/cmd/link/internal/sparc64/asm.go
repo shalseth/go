@@ -29,6 +29,16 @@ func adddynrel(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loade
 			ldr.Errorf(s, "unexpected relocation type %d (%s)", r.Type(), sym.RelocName(target.Arch, r.Type()))
 			return false
 		}
+		if rt == objabi.R_ADDR && ldr.SymType(targ) == sym.SDYNIMPORT {
+			return addDynAddr(target, ldr, syms, s, r, rIdx)
+		}
+		if rt == objabi.R_CALLSPARC64 && ldr.SymType(targ) == sym.SDYNIMPORT {
+			addpltsym(target, ldr, syms, targ)
+			su := ldr.MakeSymbolUpdater(s)
+			su.SetRelocSym(rIdx, syms.PLT)
+			su.SetRelocAdd(rIdx, r.Add()+int64(ldr.SymPlt(targ)))
+			return true
+		}
 
 	// Relocations read from host ELF objects (internal linking of cgo
 	// code). Convert each to the internal relocation that applies the
@@ -131,6 +141,27 @@ func adddynrel(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loade
 	// does not provide on this port).
 	ldr.Errorf(s, "adddynrel: unsupported dynamic relocation for symbol %s (type %d)", ldr.SymName(targ), r.Type())
 	return false
+}
+
+// addDynAddr makes the dynamic linker fill in a pointer in data to a
+// symbol from a shared library.
+func addDynAddr(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loader.Sym, r loader.Reloc, rIdx int) bool {
+	targ := r.Sym()
+	if t := ldr.SymType(s); !t.IsDATA() && !t.IsNOPTRDATA() && !t.IsRODATA() {
+		return false
+	}
+	if r.Siz() != 8 {
+		ldr.Errorf(s, "unexpected relocation for dynamic symbol %s", ldr.SymName(targ))
+		return false
+	}
+	ld.Adddynsym(ldr, target, syms, targ)
+	rela := ldr.MakeSymbolUpdater(syms.Rela)
+	rela.AddAddrPlus(target.Arch, s, int64(r.Off()))
+	rela.AddUint64(target.Arch, elf.R_INFO(uint32(ldr.SymDynid(targ)), uint32(elf.R_SPARC_64)))
+	rela.AddUint64(target.Arch, uint64(r.Add()))
+	su := ldr.MakeSymbolUpdater(s)
+	su.SetRelocType(rIdx, objabi.ElfRelocOffset) // ignore during relocsym
+	return true
 }
 
 // TLS relocation types from the SPARC V9 ABI, which debug/elf does not

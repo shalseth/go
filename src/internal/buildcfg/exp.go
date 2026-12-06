@@ -87,7 +87,7 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 		JSONv2:                true,
 		MapSplitGroup:         true,
 		GoListExportNewFormat: true,
-		RuntimeCgoPurego:      goarch != "sparc64", // sparc64 still uses the C runtime/cgo
+		RuntimeCgoPurego:      true,
 		SIMDStable:            true,
 		TrimBuildCache:        true,
 	}

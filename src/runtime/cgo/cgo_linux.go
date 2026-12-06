@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	// SIG_SETMASK is 3 on MIPS Linux and 2 on all other Linux architectures.
-	_SIG_SETMASK             = 2 + (goarch.IsMips | goarch.IsMipsle | goarch.IsMips64 | goarch.IsMips64le)
+	// SIG_SETMASK is 3 on MIPS Linux, 4 on SPARC Linux and 2 on all other
+	// Linux architectures.
+	_SIG_SETMASK             = 2 + (goarch.IsMips | goarch.IsMipsle | goarch.IsMips64 | goarch.IsMips64le) + 2*goarch.IsSparc64
 	_EAGAIN                  = 11
 	_PTHREAD_CREATE_DETACHED = 1
 )
