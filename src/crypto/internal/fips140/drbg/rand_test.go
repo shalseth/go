@@ -105,9 +105,11 @@ func TestReadConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	// There can't be more slots than concurrent calls.
-	if all := checkSlots(t); len(all) == 0 || len(all) > goroutines {
-		t.Errorf("got %d slots, want 1 to %d", len(all), goroutines)
+	// acquireSlot tries the slots one at a time, so it can occasionally add
+	// a slot while another is free, if that one was released after it was
+	// tried. Allow for that, but catch slots not being reused.
+	if all := checkSlots(t); len(all) == 0 || len(all) > 2*goroutines {
+		t.Errorf("got %d slots, want 1 to %d", len(all), 2*goroutines)
 	}
 }
 
