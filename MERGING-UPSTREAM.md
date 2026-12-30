@@ -18,15 +18,15 @@ Paths and machines below are this setup's; adjust for another.
 | `/root/goport/go` | port checkout, branch `sparc64` |
 | `/root/gomerge` | throwaway worktree for the merge |
 
-Two machines. The merge, the build and the suite run on the T7 (SPARC M7,
-256 threads), which is several times faster. Publishing runs on the T4
-(UltraSPARC T4-1), which has the signing key, `gh` and the overlay checkout.
-The merge commit moves between them as a `git bundle`, so no throwaway branch
-is pushed:
+Two machines. Everything that builds or publishes runs on the T7 (SPARC M7,
+256 threads), which is several times faster: the merge, the build, the
+suite, the signed commits, the push and the release. The T4 (UltraSPARC
+T4-1) runs one more validation sweep on the same commits before they are
+pushed. It gets them as a `git bundle`, so no throwaway branch is pushed:
 
-    git bundle create /root/merge.bundle sparc64..merge-upstream-YYYYMMDD
-    # copy it over, then on the other machine:
-    git fetch /tmp/merge.bundle merge-upstream-YYYYMMDD:merge-upstream-YYYYMMDD
+    git bundle create /root/goport/handoff.bundle origin/sparc64..merge-upstream-YYYYMMDD
+    # copy it over, then on the T4:
+    git fetch /root/goport/handoff.bundle HEAD:validate && git checkout --detach validate
 
 Rough costs on the T7: `make.bash` ~3 min, `dist test -k` ~10-12 min. On the
 T4: `make.bash` ~12 min, `dist test -k` ~40 min, `emerge go-9999` ~12 min.
@@ -270,9 +270,9 @@ to move on:
     git push origin sparc64
     git worktree remove /root/gomerge
 
-Pushing is done from the T4 (see above). Then tag the merge, so any past
-toolchain can be checked out and rebuilt. When a release follows, as it
-normally does, the release tag in step 6 is that tag; don't tag twice:
+Then tag the merge, so any past toolchain can be checked out and rebuilt.
+When a release follows, as it normally does, the release tag in step 6 is
+that tag; don't tag twice:
 
     TAG=sparc64-$(date +%Y%m%d)
     git tag -a $TAG -m "merged upstream through $(git rev-parse --short upstream/master)"
@@ -290,6 +290,9 @@ every earlier tag reachable. Confirm with
 ---
 
 ## 6. Release
+
+On the T7, `/root/goport/release.sh TAG MESSAGE NOTES` does all of this
+section in order and publishes nothing unless the tarball verifies.
 
 Build the tarball from `/root/goport/go`, never from `/usr/lib/go`: the
 ebuild's `src_install` strips every `testdata` directory, so a GOROOT taken
