@@ -1477,7 +1477,7 @@ func (r *stackObjectRecord) gcdata() (uintptr, *byte) {
 // This is exported as ABI0 via linkname so obj can call it.
 //
 //go:nosplit
-//go:linkname morestackc
+//go:linknamestd morestackc
 func morestackc() {
 	throw("attempt to execute system stack code on user stack")
 }

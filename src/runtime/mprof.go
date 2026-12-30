@@ -83,7 +83,7 @@ type bucket struct {
 }
 
 // A memRecord is the bucket data for a bucket of type memProfile,
-// part of the memory profile.
+// part of the memory profiles.
 type memRecord struct {
 	// The following complex 3-stage scheme of stats accumulation
 	// is required to obtain a consistent picture of mallocs and frees
@@ -952,11 +952,11 @@ func (r *StackRecord) Stack() []uintptr {
 }
 
 // MemProfileRate controls the fraction of memory allocations
-// that are recorded and reported in the memory profile.
+// that are recorded and reported in the memory profiles.
 // The profiler aims to sample an average of
 // one allocation per MemProfileRate bytes allocated.
 //
-// To include every allocated block in the profile, set MemProfileRate to 1.
+// To include every allocated block in the profiles, set MemProfileRate to 1.
 // To turn off profiling entirely, set MemProfileRate to 0.
 //
 // The tools that process the memory profiles assume that the
@@ -1146,12 +1146,41 @@ func copyMemProfileRecord(dst *MemProfileRecord, src profilerecord.MemProfileRec
 	clear(dst.Stack0[i:])
 }
 
-// pprof_memProfileInternal is the runtime/pprof entry point into
+// pprof_memProfileInternal should be an internal detail,
+// but widely used packages access it using linkname.
+// Notable members of the hall of shame include:
+//   - github.com/grafana/pyroscope-go/godeltaprof
+//
+// Do not remove or change the type signature.
+// See go.dev/issue/67401.
+//
+//go:linkname pprof_memProfileInternal
+func pprof_memProfileInternal(p []oldMemProfileRecord, inuseZero bool) (n int, ok bool) {
+	return memProfileInternal(len(p), inuseZero, func(r profilerecord.MemProfileRecord) {
+		p[0] = oldMemProfileRecord{
+			ObjectSize:   r.ObjectSize,
+			AllocObjects: r.AllocObjects,
+			FreeObjects:  r.FreeObjects,
+			Stack:        r.Stack,
+		}
+		p = p[1:]
+	}, nil)
+}
+
+// This type exists for compatibility, to avoid breaking pprof_memProfileInternal.
+// Do not modify the fields.
+type oldMemProfileRecord struct {
+	ObjectSize                int64
+	AllocObjects, FreeObjects int64
+	Stack                     []uintptr
+}
+
+// pprof_memProfileInternalMetrics is the runtime/pprof entry point into
 // memProfileInternal. If metrics is non-nil, it is populated with runtime
 // metrics collected at the moment the active heap profile was last published.
 //
-//go:linknamestd pprof_memProfileInternal runtime/pprof.pprof_memProfileInternal
-func pprof_memProfileInternal(p []profilerecord.MemProfileRecord, inuseZero bool, metrics *profilerecord.MemProfileMetrics) (n int, ok bool) {
+//go:linknamestd pprof_memProfileInternalMetrics runtime/pprof.pprof_memProfileInternalMetrics
+func pprof_memProfileInternalMetrics(p []profilerecord.MemProfileRecord, inuseZero bool, metrics *profilerecord.MemProfileMetrics) (n int, ok bool) {
 	return memProfileInternal(len(p), inuseZero, func(r profilerecord.MemProfileRecord) {
 		p[0] = r
 		p = p[1:]
@@ -1276,6 +1305,14 @@ func copyBlockProfileRecord(dst *BlockProfileRecord, src profilerecord.BlockProf
 	clear(dst.Stack0[i:])
 }
 
+// pprof_blockProfileInternal should be an internal detail,
+// but widely used packages access it using linkname.
+// Notable members of the hall of shame include:
+//   - github.com/grafana/pyroscope-go/godeltaprof
+//
+// Do not remove or change the type signature.
+// See go.dev/issue/67401.
+//
 //go:linkname pprof_blockProfileInternal
 func pprof_blockProfileInternal(p []profilerecord.BlockProfileRecord) (n int, ok bool) {
 	return blockProfileInternal(len(p), func(r profilerecord.BlockProfileRecord) {
@@ -1327,6 +1364,14 @@ func mutexProfileInternal(size int, copyFn func(profilerecord.BlockProfileRecord
 	return
 }
 
+// pprof_mutexProfileInternal should be an internal detail,
+// but widely used packages access it using linkname.
+// Notable members of the hall of shame include:
+//   - github.com/grafana/pyroscope-go/godeltaprof
+//
+// Do not remove or change the type signature.
+// See go.dev/issue/67401.
+//
 //go:linkname pprof_mutexProfileInternal
 func pprof_mutexProfileInternal(p []profilerecord.BlockProfileRecord) (n int, ok bool) {
 	return mutexProfileInternal(len(p), func(r profilerecord.BlockProfileRecord) {
@@ -1367,7 +1412,7 @@ func threadCreateProfileInternal(size int, copyFn func(profilerecord.StackRecord
 	return
 }
 
-//go:linkname pprof_threadCreateInternal
+//go:linknamestd pprof_threadCreateInternal
 func pprof_threadCreateInternal(p []profilerecord.StackRecord) (n int, ok bool) {
 	return threadCreateProfileInternal(len(p), func(r profilerecord.StackRecord) {
 		p[0] = r
@@ -1375,7 +1420,7 @@ func pprof_threadCreateInternal(p []profilerecord.StackRecord) (n int, ok bool) 
 	})
 }
 
-//go:linkname pprof_goroutineProfileWithLabels
+//go:linknamestd pprof_goroutineProfileWithLabels
 func pprof_goroutineProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
 	return goroutineProfileWithLabels(p, labels)
 }
@@ -1389,7 +1434,7 @@ func goroutineProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.P
 	return goroutineProfileWithLabelsConcurrent(p, labels)
 }
 
-//go:linkname pprof_goroutineLeakProfileWithLabels
+//go:linknamestd pprof_goroutineLeakProfileWithLabels
 func pprof_goroutineLeakProfileWithLabels(p []profilerecord.StackRecord, labels []unsafe.Pointer) (n int, ok bool) {
 	return goroutineLeakProfileWithLabels(p, labels)
 }

@@ -425,6 +425,7 @@ func TestLinkedSections(t *testing.T) {
 					"wasm_scheduler_loop": typeEmpty,
 					"wasm_goentry":        typeEmpty,
 					"wasm_resume":         cat([]byte{0x60, 0x01, I32, 0x01}, contRef), // (i32) -> (ref null $cont)
+					"wasm_unwind_stop":    {0x60, 0x01, I64, 0x00},                     // (i64) -> ()
 					"runtime.deferreturn": typeGo,
 					"main.main":           typeGo,
 				})
@@ -470,7 +471,7 @@ func TestLinkedSections(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, name := range []string{"wasm_scheduler_loop", "wasm_resume", "wasm_goentry"} {
+				for _, name := range []string{"wasm_scheduler_loop", "wasm_resume", "wasm_unwind_stop", "wasm_goentry"} {
 					if _, ok := funcTypes[name]; ok {
 						t.Errorf("unexpected function %s without GOWASM=stackswitch", name)
 					}
@@ -621,7 +622,8 @@ func nodeMajorVersion(path string) int {
 // GOWASM=stackswitch, validators enable stack switching and its
 // prerequisite proposals (exception handling, typed function references,
 // and GC). Without it, those proposals are disabled where possible to
-// verify that the module does not use them.
+// verify that the module does not use them. The stackswitch cases run
+// only when GOWASM=stackswitch is set.
 func TestValidateLinked(t *testing.T) {
 	for _, v := range validators {
 		t.Run(v.name, func(t *testing.T) {
@@ -632,6 +634,9 @@ func TestValidateLinked(t *testing.T) {
 			for _, goos := range targetGOOSes(t) {
 				for _, gowasm := range []string{"", "stackswitch"} {
 					t.Run(goos+"/GOWASM="+gowasm, func(t *testing.T) {
+						if gowasm == "stackswitch" {
+							requireGOWASMStackSwitch(t)
+						}
 						file := linkHello(t, goos, gowasm)
 						args := v.args(t, path, file, gowasm)
 						if args == nil {

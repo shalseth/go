@@ -7,10 +7,11 @@ package load
 // This file implements workspace-specified analyzers in go test:
 // directories enable analyzers with directives (enable and disable
 // declarations) in a file named go.vet, whose syntax follows that of
-// go.mod, and go test runs them over the relevant packages (with
-// GOEXPERIMENT=vetfiles; see cfg.Experiment.VetFiles). For now, only
-// the go.vet files of the standard library (GOROOT/src) are read;
-// they declare go test's vet checks.
+// go.mod, and go test runs them over the relevant packages. go test's
+// own vet checks are declared the same way, by the go.vet files of the
+// standard library (GOROOT/src), which enable analyzers of the vet
+// suite. No go.vet file is read without GOEXPERIMENT=vetfiles (see
+// cfg.Experiment.VetFiles); go test then runs cmd/vet, as before.
 //
 // This file implements the static stage of resolution for the
 // declarations: parsing them, and computing which apply to each
@@ -54,10 +55,6 @@ import (
 // [vetfile.EnclosingDirs].)
 func readVetFile(dir, dirPath string, std bool) []*VetRef {
 	return vetFileCache.Do(dir, func() []*VetRef {
-		if !std {
-			// TODO(adonovan): relax this restriction (see CL 857003).
-			return nil // only the go.vet files of std are read
-		}
 		f, err := vetfile.Read(dir, dirPath, std)
 		if err != nil {
 			if list, ok := errors.AsType[modfile.ErrorList](err); ok {
@@ -71,7 +68,7 @@ func readVetFile(dir, dirPath string, std bool) []*VetRef {
 		}
 		var refs []*VetRef
 		for _, decl := range f.Decls {
-			refs = append(refs, &VetRef{Decl: decl, Std: std})
+			refs = append(refs, &VetRef{Decl: decl, Std: std, DirPath: dirPath})
 		}
 		return refs
 	})
@@ -174,16 +171,11 @@ func importersRefs(p *Package) []*VetRef {
 // standard library; otherwise only those of the standard library
 // apply.
 //
-// If vetFlag is non-nil, it is the reference of an explicit -vet flag
-// (see [VetSuiteRef]), which overrides the standard library's
-// configuration of the vet checks (see [vetFlagOverrides]), and
-// applies to every root package, least specifically.
-//
 // All calls must precede [AnalysisToolPackage], which consults the
 // negations they matched (see [VetRef.Matched]).
 //
 // Not safe for concurrent use.
-func AnalyzersFor(p *Package, vetFlag *VetRef) []*VetRef {
+func AnalyzersFor(p *Package) []*VetRef {
 	var (
 		// refs, in order of specificity
 		ancestors []*VetRef // "." and "./..."
@@ -253,24 +245,5 @@ func AnalyzersFor(p *Package, vetFlag *VetRef) []*VetRef {
 		result = append(result, ref)
 	}
 
-	// The -vet=... flag disables the standard library's
-	// configuration of the vet checks and enables only the
-	// named ones.
-	if vetFlag != nil {
-		result = slices.DeleteFunc(result, vetFlagOverrides)
-		result = append(result, vetFlag)
-	}
-
 	return result
-}
-
-// vetFlagOverrides reports whether an explicit -vet flag of go test
-// overrides the reference: whether it belongs to the standard library's
-// configuration of the vet checks, that is, it is a declaration of the
-// standard library that refers to the vet suite, or that disables
-// analyzers by name (such as unsafeptr in GOROOT/src/go.vet). Other
-// declarations of the standard library, which enable analyzers outside
-// the vet suite, are unaffected by the flag.
-func vetFlagOverrides(ref *VetRef) bool {
-	return ref.Std && (ref.InVetSuite() || ref.ByName())
 }
